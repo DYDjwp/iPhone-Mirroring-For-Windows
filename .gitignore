@@ -5,3 +5,4 @@ UxPlay/build/
 tests/
 runtime/
 **/__pycache__/
+bt_drivers/
