@@ -70,7 +70,10 @@ The Windows application generates a random authentication token when starting th
 
 ## Installation from a Release
 
-This is the recommended installation method for most users.
+> [!NOTE]
+> Version **1.0.0** will be released soon. Release builds are not available yet, so this installation method cannot currently be used. Please build IMFW from source for now.
+
+This will be the recommended installation method for most users once the first release is available.
 
 1. Open the repository's **Releases** page.
 2. Download `IMFW.zip` from the latest release.
@@ -291,6 +294,7 @@ When reporting a problem, include the relevant logs, the Windows version, the iP
 
 - Shared clipboard between iPhone and Windows
 - Bluetooth-device migration from the Windows Bluetooth stack to BlueZ
+- Native Windows Classic Bluetooth HID peripheral support to control iPhone without attaching the Bluetooth adapter to WSL through `usbipd-win`
 
 ## Contributing
 
