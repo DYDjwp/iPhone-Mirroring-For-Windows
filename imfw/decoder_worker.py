@@ -101,7 +101,8 @@ def _enumerate_loaded_ffmpeg_modules() -> list[str]:
 def worker_main(
     input_queue: Any,
     control_queue: Any,
-    output_queue: Any,
+    status_queue: Any,
+    frame_queue: Any,
     log_file: str,
     pipeline_mode: str,
     preview_max_width: int,
@@ -131,6 +132,23 @@ def worker_main(
             log_fp.flush()
         except Exception:
             pass
+
+    def _put_status(message: tuple[Any, ...]) -> None:
+        """Deliver decoder state without silently losing progress messages.
+
+        Preview RGB frames are disposable, but ready/done/error/fatal messages
+        drive the parent's watchdog.  Keeping them on a separate queue prevents
+        a large preview from evicting a completion notification and causing a
+        false decoder restart.
+        """
+        while True:
+            try:
+                status_queue.put(message, timeout=0.5)
+                return
+            except queue.Full:
+                continue
+            except (EOFError, OSError, ValueError):
+                return
 
     _log(f"worker start; python={sys.version}; exe={sys.executable}; mode={pipeline_mode}")
     _log(f"worker PATH={os.environ.get('PATH', '')}")
@@ -171,9 +189,11 @@ def worker_main(
             return
         try:
             faulthandler.cancel_dump_traceback_later()
-            if note:
-                stack_fp.write(f"\n===== waiting in {stage} at {time.time():.6f} =====\n")
-                stack_fp.flush()
+            # Do not write a "waiting in ..." line for every normally
+            # completed decode/reformat call. Those markers made the stack log
+            # look like a continuous failure even though the watchdog was
+            # always cancelled a few milliseconds later. A real native stall
+            # still produces the faulthandler traceback below after `timeout`.
             faulthandler.dump_traceback_later(
                 timeout,
                 repeat=False,
@@ -195,7 +215,7 @@ def worker_main(
         import av
     except BaseException as exc:
         _log(f"PyAV import failed: {type(exc).__name__}: {exc}")
-        output_queue.put(("fatal", f"PyAV import failed: {exc}"))
+        _put_status(("fatal", f"PyAV import failed: {exc}"))
         if stack_fp is not None:
             try:
                 stack_fp.close()
@@ -222,7 +242,7 @@ def worker_main(
     for module_path in _enumerate_loaded_ffmpeg_modules():
         _log(f"loaded-media-module(before-open)={module_path}")
     try:
-        output_queue.put(("ready", getattr(av, "__version__", "?"), os.getpid()))
+        _put_status(("ready", getattr(av, "__version__", "?"), os.getpid()))
     except Exception:
         pass
 
@@ -431,7 +451,7 @@ def worker_main(
                         f"{type(exc).__name__}: {exc}",
                     )
                     try:
-                        output_queue.put(("error", seq, f"decoder open: {exc}", dt))
+                        _put_status(("error", seq, f"decoder open: {exc}", dt))
                     except Exception:
                         pass
                     close_context(keep_config=True)
@@ -455,7 +475,7 @@ def worker_main(
                 cancel_native_watchdog()
                 dt = (time.perf_counter() - decode_start) * 1000.0
                 _log(f"decode error seq={seq} dt={dt:.2f}ms {type(exc).__name__}: {exc}")
-                output_queue.put(("error", seq, str(exc), dt))
+                _put_status(("error", seq, str(exc), dt))
                 first_decode = False
                 continue
             finally:
@@ -475,7 +495,7 @@ def worker_main(
                 # stays intact and the picture never corrupts — the preview
                 # rate just dips until the backlog clears.
                 try:
-                    if output_queue.full():
+                    if frame_queue.full():
                         make_preview = False
                         preview_skip_count += 1
                         if preview_skip_count <= 5 or preview_skip_count % 60 == 0:
@@ -512,7 +532,7 @@ def worker_main(
                     cancel_native_watchdog()
                     dt = (time.perf_counter() - convert_start) * 1000.0
                     _log(f"reformat error seq={seq} dt={dt:.2f}ms {type(exc).__name__}: {exc}")
-                    output_queue.put(("error", seq, f"reformat: {exc}", dt))
+                    _put_status(("error", seq, f"reformat: {exc}", dt))
                     continue
                 finally:
                     cancel_native_watchdog()
@@ -536,21 +556,17 @@ def worker_main(
                     pts_ns,
                 )
                 try:
-                    output_queue.put_nowait(message)
+                    frame_queue.put_nowait(message)
                 except queue.Full:
                     try:
-                        output_queue.get_nowait()
+                        frame_queue.get_nowait()
                     except Exception:
                         pass
                     try:
-                        output_queue.put_nowait(message)
+                        frame_queue.put_nowait(message)
                     except Exception:
                         pass
-            else:
-                try:
-                    output_queue.put_nowait(("done", seq, len(frames), decode_ms))
-                except queue.Full:
-                    pass
+            _put_status(("done", seq, len(frames), decode_ms))
     finally:
         cancel_native_watchdog()
         close_context()

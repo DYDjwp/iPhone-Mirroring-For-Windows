@@ -48,6 +48,7 @@ typedef struct audio_renderer_s {
     GstElement *appsrc; 
     GstElement *pipeline;
     GstElement *volume;
+    GstElement *sink;
     GstBus *bus;
     unsigned char ct;
 } audio_renderer_t ;
@@ -63,6 +64,19 @@ static gint64 audio_restart_started_us = 0;
 /* Mark the first compressed frame after a stream boundary as discontinuous so
  * avdec_aac/audioresample do not carry timing or overlap state across clips. */
 static gboolean audio_discont_pending = FALSE;
+/* The original AirPlay timestamp mapping intentionally adds about 200 ms of
+ * AAC lead while the first clock sync is being established.  That is useful
+ * for the first stream, but it creates a very noticeable silent gap every time
+ * a short-video app tears down and recreates the AAC stream.  For subsequent
+ * streams, keep one constant per-stream offset so the first valid frame starts
+ * close to the current pipeline running time without introducing cumulative
+ * drift. */
+static gboolean audio_stream_seen = FALSE;
+static gboolean audio_fast_restart_pending = FALSE;
+static gboolean audio_stream_pts_offset_valid = FALSE;
+static gint64 audio_stream_pts_offset_ns = 0;
+#define AUDIO_RESTART_REBASE_THRESHOLD_NS ((gint64)(80 * GST_MSECOND))
+#define AUDIO_RESTART_TARGET_LEAD_NS ((gint64)(20 * GST_MSECOND))
 /* audio_renderer_start/flush run on the RTSP/control thread while audio frames
  * arrive on the RTP thread.  Serialize pipeline changes with frame submission
  * so the first packets of a new short video cannot be pushed during a flush. */
@@ -153,6 +167,8 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
     }
 
     logger = render_logger;
+    async = *audio_sync ? TRUE : FALSE;
+    vsync = *video_sync ? TRUE : FALSE;
     
     aac = check_plugin_feature (avdec_aac);
     alac = check_plugin_feature (avdec_alac);
@@ -186,23 +202,20 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
             /* Normal path: local audio output */
             g_string_append (launch, "level ! ");
             g_string_append (launch, audiosink);
+            g_string_append (launch, " name=audio_sink");
             switch(i) {
             case 1:  /*ALAC*/
-                if (*audio_sync) {
+                if (async) {
                     g_string_append (launch, " sync=true");
-                    async = TRUE;
                 } else {
                     g_string_append (launch, " sync=false");
-                    async = FALSE;
                 }
                 break;
             default:
-                if (*video_sync) {
+                if (vsync) {
                     g_string_append (launch, " sync=true");
-                    vsync = TRUE;
                 } else {
                     g_string_append (launch, " sync=false");
-                    vsync = FALSE;
                 }
                 break;
             }
@@ -224,6 +237,8 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
         renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);
         renderer_type[i]->appsrc = gst_bin_get_by_name (GST_BIN (renderer_type[i]->pipeline), "audio_source");
         renderer_type[i]->volume = gst_bin_get_by_name (GST_BIN (renderer_type[i]->pipeline), "volume");
+        renderer_type[i]->sink = audio_rtp ? NULL :
+            gst_bin_get_by_name (GST_BIN (renderer_type[i]->pipeline), "audio_sink");
         switch (i) {
         case 0:
             caps =  gst_caps_from_string(aac_eld_caps);
@@ -261,6 +276,48 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
         gst_caps_unref(caps);
     }
     g_object_unref(clock);
+}
+
+void audio_renderer_set_sync(bool audio_sync_value, bool video_sync_value) {
+    g_mutex_lock(&audio_renderer_mutex);
+
+    async = audio_sync_value ? TRUE : FALSE;
+    vsync = video_sync_value ? TRUE : FALSE;
+
+    if (!audio_rtp) {
+        for (int i = 0; i < NFORMATS; i++) {
+            audio_renderer_t *item = renderer_type[i];
+            if (!item || !item->sink) {
+                continue;
+            }
+            gboolean item_sync = (item->ct == 2) ? async : vsync;
+            g_object_set(item->sink, "sync", item_sync, NULL);
+        }
+    }
+
+    if (renderer) {
+        if (renderer->ct == 2) {
+            sync = async;
+        } else if (renderer->ct == 8 || renderer->ct == 4) {
+            sync = vsync;
+        } else {
+            sync = FALSE;
+        }
+        /* The next compressed frame belongs to a potentially different timing
+         * policy. Mark it discontinuous and rebuild any per-stream timestamp
+         * adjustment so switching Low <-> A/V cannot reuse an old offset. */
+        audio_discont_pending = TRUE;
+        audio_restart_pending = TRUE;
+        audio_restart_started_us = g_get_monotonic_time();
+        audio_fast_restart_pending = audio_stream_seen;
+        audio_stream_pts_offset_valid = FALSE;
+        audio_stream_pts_offset_ns = 0;
+    }
+
+    logger_log(logger, LOGGER_INFO,
+               "audio synchronization changed: audio_sync=%d video_sync=%d active_sync=%d",
+               async, vsync, sync);
+    g_mutex_unlock(&audio_renderer_mutex);
 }
 
 static gboolean audio_renderer_soft_flush_locked(const char *reason) {
@@ -305,6 +362,9 @@ static gboolean audio_renderer_soft_flush_locked(const char *reason) {
     audio_restart_pending = TRUE;
     audio_restart_started_us = g_get_monotonic_time();
     audio_discont_pending = TRUE;
+    audio_fast_restart_pending = audio_stream_seen;
+    audio_stream_pts_offset_valid = FALSE;
+    audio_stream_pts_offset_ns = 0;
     logger_log(logger, LOGGER_INFO, "audio pipeline kept open and soft-flushed: %s", reason);
     return started && stopped;
 }
@@ -318,6 +378,10 @@ void audio_renderer_stop() {
         audio_restart_pending = FALSE;
         audio_restart_started_us = 0;
         audio_discont_pending = FALSE;
+        audio_stream_seen = FALSE;
+        audio_fast_restart_pending = FALSE;
+        audio_stream_pts_offset_valid = FALSE;
+        audio_stream_pts_offset_ns = 0;
     }
     g_mutex_unlock(&audio_renderer_mutex);
 }
@@ -362,6 +426,11 @@ void  audio_renderer_start(unsigned char *ct) {
     int id = -1;
 
     g_mutex_lock(&audio_renderer_mutex);
+    gboolean is_restart = audio_stream_seen;
+    audio_stream_seen = TRUE;
+    audio_fast_restart_pending = is_restart;
+    audio_stream_pts_offset_valid = FALSE;
+    audio_stream_pts_offset_ns = 0;
     get_renderer_type(ct, &id);
     if (id >= 0 && renderer) {
         if (*ct != renderer->ct) {
@@ -419,9 +488,6 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
 
     buffer = gst_buffer_new_allocate(NULL, *data_len, NULL);
     g_assert(buffer != NULL);
-    if (sync) {
-        GST_BUFFER_PTS(buffer) = pts;
-    }
     gst_buffer_fill(buffer, 0, data, *data_len);
 
     bool valid = false;
@@ -458,16 +524,49 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
 
         double scheduled_lead_ms = 0.0;
         gboolean have_scheduled_lead = FALSE;
+        GstClockTime running_now = GST_CLOCK_TIME_NONE;
         if (sync) {
             GstClock *clock = gst_element_get_clock(renderer->pipeline);
             if (clock) {
                 GstClockTime clock_now = gst_clock_get_time(clock);
                 if (clock_now >= gst_audio_pipeline_base_time) {
-                    GstClockTime running_now = clock_now - gst_audio_pipeline_base_time;
-                    scheduled_lead_ms = ((double)((gint64)pts - (gint64)running_now)) / 1000000.0;
-                    have_scheduled_lead = TRUE;
+                    running_now = clock_now - gst_audio_pipeline_base_time;
                 }
                 gst_object_unref(clock);
+            }
+
+            if (running_now != GST_CLOCK_TIME_NONE &&
+                audio_restart_pending &&
+                audio_fast_restart_pending &&
+                !audio_stream_pts_offset_valid) {
+                gint64 original_lead_ns = (gint64)pts - (gint64)running_now;
+                if (original_lead_ns > AUDIO_RESTART_REBASE_THRESHOLD_NS ||
+                    original_lead_ns < -AUDIO_RESTART_REBASE_THRESHOLD_NS) {
+                    audio_stream_pts_offset_ns =
+                        AUDIO_RESTART_TARGET_LEAD_NS - original_lead_ns;
+                    audio_stream_pts_offset_valid = TRUE;
+                    logger_log(
+                        logger,
+                        LOGGER_INFO,
+                        "audio restart timestamp rebased by %.1f ms "
+                        "(lead %.1f ms -> %.1f ms)",
+                        (double)audio_stream_pts_offset_ns / 1000000.0,
+                        (double)original_lead_ns / 1000000.0,
+                        (double)AUDIO_RESTART_TARGET_LEAD_NS / 1000000.0
+                    );
+                }
+            }
+
+            if (audio_stream_pts_offset_valid) {
+                gint64 adjusted_pts = (gint64)pts + audio_stream_pts_offset_ns;
+                pts = adjusted_pts > 0 ? (GstClockTime)adjusted_pts : 0;
+            }
+            GST_BUFFER_PTS(buffer) = pts;
+
+            if (running_now != GST_CLOCK_TIME_NONE) {
+                scheduled_lead_ms =
+                    ((double)((gint64)pts - (gint64)running_now)) / 1000000.0;
+                have_scheduled_lead = TRUE;
             }
         }
 
@@ -491,6 +590,7 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
             audio_restart_pending = FALSE;
             audio_restart_started_us = 0;
             audio_discont_pending = FALSE;
+            audio_fast_restart_pending = FALSE;
         }
     } else {
         gst_buffer_unref(buffer);
@@ -525,6 +625,10 @@ void audio_renderer_destroy() {
         renderer_type[i]->bus = NULL;
         gst_object_unref (renderer_type[i]->volume);
         renderer_type[i]->volume = NULL;
+        if (renderer_type[i]->sink) {
+            gst_object_unref (renderer_type[i]->sink);
+            renderer_type[i]->sink = NULL;
+        }
         gst_object_unref (renderer_type[i]->appsrc);
         renderer_type[i]->appsrc = NULL;
         gst_object_unref (renderer_type[i]->pipeline);

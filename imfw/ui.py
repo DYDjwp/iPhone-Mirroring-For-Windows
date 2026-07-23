@@ -74,7 +74,8 @@ WAITING_TEXT = "Waiting for AirPlay mirror…"
 _MOUSE_SEND_INTERVAL_MS = 8
 _MAX_PENDING_MOUSE = 384.0
 
-_UI_BUILD_TAG = "wsl-backend-ui-20260718"
+APP_VERSION = "1.0.0 imfw-dev"
+_UI_BUILD_TAG = APP_VERSION
 
 
 _HOTKEY_ACTIONS: tuple[tuple[str, str], ...] = (
@@ -601,12 +602,13 @@ class HotkeySettingsDialog(QDialog):
 
 class MainWindow(QMainWindow):
     wsl_backend_launch_finished = Signal(bool, str)
+    receiver_stop_finished = Signal(object)
 
     def __init__(self, project_dir: Path) -> None:
         super().__init__()
         trace("gui", "MainWindow.__init__ begin")
         trace("gui", f"UI build={_UI_BUILD_TAG}")
-        self.setWindowTitle("IMFW")
+        self.setWindowTitle(f"IMFW {APP_VERSION}")
         self.resize(1500, 900)
         # A low minimum width lets the window shrink all the way down to a
         # narrow portrait-phone aspect ratio so there are no black bars.
@@ -639,6 +641,8 @@ class MainWindow(QMainWindow):
         self.ble_backend.start()
         self._song_status_opened = False
         self._wsl_backend_starting = False
+        self._receiver_stop_in_progress = False
+        self._receiver_stop_thread: threading.Thread | None = None
         self._mouse_pending_x = 0.0
         self._mouse_pending_y = 0.0
         self._mouse_pending_wheel = 0.0
@@ -1266,6 +1270,10 @@ class MainWindow(QMainWindow):
         self.screenshot_browse_button.clicked.connect(self._browse_screenshot_dir)
         self.wsl_backend_launch_finished.connect(
             self._on_wsl_backend_launch_finished,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self.receiver_stop_finished.connect(
+            self._on_receiver_stop_finished,
             Qt.ConnectionType.QueuedConnection,
         )
         # High-frequency mouse movement is delivered through direct callbacks
@@ -2810,10 +2818,78 @@ class MainWindow(QMainWindow):
         if lines:
             self.log_edit.appendPlainText("\n".join(lines))
 
+    def _begin_receiver_stop(self) -> None:
+        """Stop the native receiver outside the Qt GUI thread.
+
+        ReceiverHost.stop() intentionally waits for a graceful native shutdown
+        and then joins decoder/pipe threads.  That cleanup can take several
+        seconds when the native process ignores SHUTDOWN, so calling it from a
+        button handler freezes repainting and input.
+        """
+        if self._receiver_stop_in_progress:
+            return
+
+        self._receiver_stop_in_progress = True
+        self.start_button.setEnabled(False)
+        self.start_button.setText("Stopping receiver…")
+        # This UI uses QMainWindow.statusBar(); there is no status_label.
+        # Status text is informational only and must never prevent shutdown.
+        try:
+            self.statusBar().showMessage("Stopping receiver in the background…")
+        except BaseException as exc:
+            trace_exception("receiver-stop-status", exc)
+
+        def worker() -> None:
+            error: str | None = None
+            try:
+                self.host.stop()
+            except BaseException as exc:
+                trace_exception("receiver-stop-worker", exc)
+                error = f"Failed to stop receiver: {exc}"
+            self.receiver_stop_finished.emit(error)
+
+        thread = threading.Thread(
+            target=worker,
+            name="receiver-stop-worker",
+            daemon=True,
+        )
+        self._receiver_stop_thread = thread
+        thread.start()
+
+    def _on_receiver_stop_finished(self, error: object) -> None:
+        self._receiver_stop_in_progress = False
+        self._receiver_stop_thread = None
+        self.start_button.setEnabled(True)
+        self.start_button.setText(
+            "Stop receiver" if self.host.running else "Start receiver"
+        )
+        self._set_start_button_role("danger" if self.host.running else "primary")
+        if error:
+            self.statusBar().showMessage("Receiver stop failed")
+            self._show_error(str(error))
+        elif not self.host.running:
+            self.statusBar().showMessage("Stopped")
+
+    def _stop_receiver_for_close(self) -> None:
+        """Avoid racing application shutdown with an active stop worker."""
+        thread = self._receiver_stop_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+            if thread.is_alive():
+                trace("gui", "receiver stop worker still active during close")
+            return
+        self.host.stop()
+
     def _toggle_receiver(self) -> None:
-        trace("gui", f"toggle receiver; running={self.host.running}")
+        trace(
+            "gui",
+            f"toggle receiver; running={self.host.running} "
+            f"stopping={self._receiver_stop_in_progress}",
+        )
+        if self._receiver_stop_in_progress:
+            return
         if self.host.running:
-            self.host.stop()
+            self._begin_receiver_stop()
             return
         try:
             selected_resolution = self._resolution_with_fps(
@@ -3020,7 +3096,7 @@ class MainWindow(QMainWindow):
             ("close raw input", self.mouse_capture.close),
             ("save settings", self._save_settings),
             ("stop song status service", self.song_status_service.stop),
-            ("stop AirPlay receiver", self.host.stop),
+            ("stop AirPlay receiver", self._stop_receiver_for_close),
             ("close song database", self.song_database.close),
             # Stop the shared command worker before sending quit through a fresh
             # socket. This guarantees that no queued poll/input/media request can
@@ -3057,6 +3133,8 @@ def run_app(project_dir: Path) -> int:
         trace("gui", note)
     app = QApplication(sys.argv)
     app.setApplicationName("IMFW")
+    app.setApplicationDisplayName(f"IMFW {APP_VERSION}")
+    app.setApplicationVersion(APP_VERSION)
     app.setStyleSheet(STYLESHEET)
     window = MainWindow(project_dir)
     window.show()

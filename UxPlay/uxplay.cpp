@@ -72,11 +72,10 @@
 #include <dbus/dbus.h>
 #endif
 
+#define VERSION "1.0.0 imfw-dev"
 #ifdef IMFW_RECEIVER
-#define VERSION "1.74-imfw-meta-v6-rtsp-trace"
 #define DEFAULT_NAME "IMFW"
 #else
-#define VERSION "1.74"
 #define DEFAULT_NAME "UxPlay"
 #endif
 
@@ -218,8 +217,11 @@ static bool ipc_enabled = true;
 static bool ipc_enabled = false;
 #endif
 static std::string ipc_ctrl_pipe = UXPLAY_IPC_CTRL_PIPE_NAME;
+/* Empty keeps compatibility with legacy hosts that use one duplex control
+ * pipe. IMFW passes a dedicated command pipe to avoid synchronous duplex I/O
+ * serialization on Windows. */
+static std::string ipc_cmd_pipe;
 static std::string ipc_video_pipe = UXPLAY_IPC_VIDEO_PIPE_NAME;
-static std::string ipc_meta_pipe = UXPLAY_IPC_META_PIPE_NAME;
 static int latency_mode = UXPLAY_MODE_LOW_LATENCY;
 static uint64_t ipc_video_seq = 0;
 static uint32_t ipc_video_w = 0;
@@ -589,7 +591,7 @@ static gboolean ipc_poll_callback(gpointer loop) {
     uint32_t plen = 0;
     int rc = uxplay_ipc_poll_host(&type, payload, sizeof(payload), &plen);
     if (rc < 0) {
-        LOGE("IPC control pipe closed by host");
+        LOGI("IPC command pipe closed by host");
         relaunch_video = false;
         g_main_loop_quit((GMainLoop *) loop);
         return FALSE;
@@ -613,10 +615,24 @@ static gboolean ipc_poll_callback(gpointer loop) {
             } else {
                 video_sync = true;
             }
+            if (use_audio) {
+                audio_renderer_set_sync(audio_sync, video_sync);
+            }
             uxplay_ipc_set_mode(latency_mode);
             LOGI("latency mode set to %s", latency_mode == UXPLAY_MODE_LOW_LATENCY ? "low" : "av");
         }
         break;
+    case UXPLAY_MSG_REQUEST_VIDEO_RESYNC:
+        LOGI("host requested video resynchronization");
+        /* There is no PLI/FIR-style keyframe request in this legacy AirPlay
+         * path. Rebuild the active RTSP/mirror session instead; iOS will send
+         * fresh parameter sets and an IDR when it performs SETUP again. */
+        close_window = false;
+        reset_httpd = true;
+        relaunch_video = true;
+        full_video_reset = true;
+        g_main_loop_quit((GMainLoop *) loop);
+        return FALSE;
     case UXPLAY_MSG_PING:
         uxplay_ipc_send_ctrl(UXPLAY_MSG_PONG, NULL, 0);
         break;
@@ -992,8 +1008,8 @@ static void print_info (char *name) {
     printf("-ipc      Send Annex-B video frames to host via named pipes (default)\n");
     printf("-no-ipc   Local GStreamer video window instead of IPC (debug)\n");
     printf("-ctrl-pipe <name>   Control pipe (default %s)\n", UXPLAY_IPC_CTRL_PIPE_NAME);
+    printf("-cmd-pipe <name>    Dedicated host command pipe (recommended on Windows)\n");
     printf("-video-pipe <name>  Video pipe (default %s)\n", UXPLAY_IPC_VIDEO_PIPE_NAME);
-    printf("-meta-pipe <name>   Metadata pipe, optional (default %s)\n", UXPLAY_IPC_META_PIPE_NAME);
     printf("-h265     Allow H.265 (4K) mirror streams\n");
     printf("-s wxh[@r]Requested display size / refresh (default 1920x1080@60)\n");
     printf("-fps n    Max framerate requested from client (default 30)\n");
@@ -1263,14 +1279,12 @@ static void parse_arguments (int argc, char *argv[]) {
         } else if (arg == "-ctrl-pipe") {
             if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
             ipc_ctrl_pipe = argv[++i];
+        } else if (arg == "-cmd-pipe") {
+            if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
+            ipc_cmd_pipe = argv[++i];
         } else if (arg == "-video-pipe") {
             if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
             ipc_video_pipe = argv[++i];
-        } else if (arg == "-meta-pipe") {
-            if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
-            ipc_meta_pipe = argv[++i];
-        } else if (arg == "-no-meta-pipe") {
-            ipc_meta_pipe.erase();
         } else if (arg == "-async") {
             audio_sync = true;
 	    if (i <  argc - 1) {
@@ -2774,28 +2788,9 @@ extern "C" void video_report_size(void *cls, float *width_source, float *height_
     }
 }
 
-/* Detect the container of an image blob by its magic bytes. */
-static uint16_t ipc_image_format(const unsigned char *b, int len) {
-    if (len >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) {
-        return UXPLAY_IMG_JPEG;
-    }
-    if (len >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' &&
-        b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A) {
-        return UXPLAY_IMG_PNG;
-    }
-    return UXPLAY_IMG_UNKNOWN;
-}
-
 extern "C" void audio_set_coverart(void *cls, const void *buffer, int buflen) {
     LOGI("[META-TRACE] audio_set_coverart called len=%d", buflen);
     if (buffer && buflen > 0) ipc_dump_metadata_prefix((const unsigned char *)buffer, buflen);
-    if (ipc_enabled) {
-        if (buffer && buflen > 0) {
-            uint16_t fmt = ipc_image_format((const unsigned char *)buffer, buflen);
-            uxplay_ipc_send_coverart(fmt, buffer, (uint32_t)buflen);
-        }
-        return;
-    }
     if (buffer && coverart_filename.length()) {
         write_coverart(coverart_filename.c_str(), buffer, buflen);
         LOGI("coverart size %d written to %s", buflen,  coverart_filename.c_str());
@@ -2807,11 +2802,6 @@ extern "C" void audio_set_coverart(void *cls, const void *buffer, int buflen) {
 }
 
 extern "C" void audio_stop_coverart_rendering(void *cls) {
-    if (ipc_enabled) {
-        /* tell the host to clear the current artwork */
-        uxplay_ipc_send_coverart(UXPLAY_IMG_UNKNOWN, NULL, 0);
-        return;
-    }
     if (render_coverart) {
         video_reset(cls, RESET_TYPE_RTP_SHUTDOWN);
     }
@@ -2864,19 +2854,7 @@ extern "C" void audio_set_metadata(void *cls, const void *buffer, int buflen) {
             track_album.length() ? track_album.c_str() : NULL);
     }
 
-    if (ipc_enabled) {
-        uxplay_metadata_t md;
-        memset(&md, 0, sizeof(md));
-        if (track_title.length()) snprintf(md.title, sizeof(md.title), "%s", track_title.c_str());
-        if (artist.length()) snprintf(md.artist, sizeof(md.artist), "%s", artist.c_str());
-        if (track_album.length()) snprintf(md.album, sizeof(md.album), "%s", track_album.c_str());
-        if (track_genre.length()) snprintf(md.genre, sizeof(md.genre), "%s", track_genre.c_str());
-        const std::string fallback = metadata_text.empty()
-            ? std::string("Raw DMAP metadata received; no recognized title/artist/album tags.\n")
-            : metadata_text;
-        int rc = uxplay_ipc_send_metadata(&md, fallback.c_str(), (uint32_t)fallback.size());
-        LOGI("[META-TRACE] metadata IPC send rc=%d bytes=%u", rc, (unsigned)fallback.size());
-    }
+
 }
 
 extern "C" void register_client(void *cls, const char *device_id, const char *client_pk, const char *client_name) {
@@ -3491,14 +3469,14 @@ int main (int argc, char *argv[]) {
 
     if (ipc_enabled) {
         uxplay_ipc_set_mode(latency_mode);
-        if (uxplay_ipc_init(ipc_ctrl_pipe.c_str(), ipc_video_pipe.c_str(),
-                            ipc_meta_pipe.c_str()) != 0) {
+        if (uxplay_ipc_init(ipc_ctrl_pipe.c_str(), ipc_cmd_pipe.c_str(),
+                            ipc_video_pipe.c_str()) != 0) {
             LOGE("failed to connect IPC pipes (host must create them first)");
             exit(1);
         }
-        LOGI("IPC connected: ctrl=%s video=%s meta=%s", ipc_ctrl_pipe.c_str(),
-             ipc_video_pipe.c_str(),
-             ipc_meta_pipe.length() ? ipc_meta_pipe.c_str() : "(disabled)");
+        LOGI("IPC connected: ctrl=%s cmd=%s video=%s", ipc_ctrl_pipe.c_str(),
+             ipc_cmd_pipe.length() ? ipc_cmd_pipe.c_str() : "(legacy duplex ctrl)",
+             ipc_video_pipe.c_str());
     }
 
     if (use_audio) {

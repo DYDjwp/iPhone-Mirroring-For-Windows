@@ -42,8 +42,8 @@ static int g_ready = 0;
 #define QUEUE_MAX_NODES    64
 #define QUEUE_MAX_BYTES    (16 * 1024 * 1024)
 
-/* Control / metadata pipes use overlapped I/O with this timeout so a stalled
- * host reader can never wedge an AirPlay callback thread indefinitely. */
+/* Control writes and command reads use bounded overlapped I/O so a stalled
+ * host can never wedge an AirPlay callback thread indefinitely. */
 #define CTRL_IO_TIMEOUT_MS 2000
 
 typedef struct {
@@ -53,16 +53,12 @@ typedef struct {
 } frame_node_t;
 
 static HANDLE g_ctrl = INVALID_HANDLE_VALUE;
+static HANDLE g_cmd = INVALID_HANDLE_VALUE;
 static HANDLE g_video = INVALID_HANDLE_VALUE;
-static HANDLE g_meta = INVALID_HANDLE_VALUE;  /* optional metadata pipe */
 
 /* g_lock guards g_ctrl writes + g_ready */
 static CRITICAL_SECTION g_lock;
 static int g_lock_inited = 0;
-
-/* g_meta_lock guards g_meta writes (independent of ctrl so a slow metadata
- * reader cannot stall control messages, and vice versa) */
-static CRITICAL_SECTION g_meta_lock;
 
 /* Video queue synchronization */
 static CRITICAL_SECTION g_q_lock;
@@ -272,39 +268,51 @@ static DWORD WINAPI writer_main(LPVOID arg) {
 
 #endif /* _WIN32 */
 
-int uxplay_ipc_init(const char *ctrl_pipe, const char *video_pipe, const char *meta_pipe) {
+int uxplay_ipc_init(const char *ctrl_pipe, const char *cmd_pipe,
+                    const char *video_pipe) {
 #ifdef _WIN32
     if (!g_lock_inited) {
         InitializeCriticalSection(&g_lock);
-        InitializeCriticalSection(&g_meta_lock);
         InitializeCriticalSection(&g_q_lock);
         InitializeConditionVariable(&g_q_cv);
         g_lock_inited = 1;
     }
     const char *c = ctrl_pipe && ctrl_pipe[0] ? ctrl_pipe : UXPLAY_IPC_CTRL_PIPE_NAME;
+    const char *m = cmd_pipe && cmd_pipe[0] ? cmd_pipe : NULL;
     const char *v = video_pipe && video_pipe[0] ? video_pipe : UXPLAY_IPC_VIDEO_PIPE_NAME;
 
-    /* Control pipe: duplex byte-mode (read hdr, then payload). Overlapped so
-     * writes/reads use a timeout and never wedge an AirPlay callback thread. */
-    if (connect_pipe(c, &g_ctrl, GENERIC_READ | GENERIC_WRITE,
-                     PIPE_READMODE_BYTE, FILE_FLAG_OVERLAPPED, 50) != 0) {
-        return -1;
+    if (m) {
+        /* Split control directions. This avoids a Windows synchronous duplex
+         * handle deadlock in hosts that keep one blocking ReadFile pending while
+         * another thread tries to WriteFile on the same pipe handle. */
+        if (connect_pipe(c, &g_ctrl, GENERIC_WRITE,
+                         0, FILE_FLAG_OVERLAPPED, 50) != 0) {
+            return -1;
+        }
+        if (connect_pipe(m, &g_cmd, GENERIC_READ,
+                         PIPE_READMODE_BYTE, FILE_FLAG_OVERLAPPED, 50) != 0) {
+            CloseHandle(g_ctrl);
+            g_ctrl = INVALID_HANDLE_VALUE;
+            return -1;
+        }
+    } else {
+        /* Legacy fallback for old hosts that expose one duplex control pipe. */
+        if (connect_pipe(c, &g_ctrl, GENERIC_READ | GENERIC_WRITE,
+                         PIPE_READMODE_BYTE, FILE_FLAG_OVERLAPPED, 50) != 0) {
+            return -1;
+        }
+        g_cmd = g_ctrl;
     }
     /* Video pipe: host is PIPE_ACCESS_INBOUND, so client opens WRITE-only,
      * overlapped (so the writer thread can be interrupted on shutdown). */
     if (connect_pipe(v, &g_video, GENERIC_WRITE, 0, FILE_FLAG_OVERLAPPED, 50) != 0) {
+        if (g_cmd != INVALID_HANDLE_VALUE && g_cmd != g_ctrl) {
+            CloseHandle(g_cmd);
+        }
+        g_cmd = INVALID_HANDLE_VALUE;
         CloseHandle(g_ctrl);
         g_ctrl = INVALID_HANDLE_VALUE;
         return -1;
-    }
-    /* Metadata pipe: OPTIONAL. WRITE-only byte-mode. ctrl+video already
-     * connected, so if the host created a meta pipe it exists by now; use a
-     * short retry so an intentionally-absent meta pipe fails fast. */
-    if (meta_pipe && meta_pipe[0]) {
-        if (connect_pipe(meta_pipe, &g_meta, GENERIC_WRITE, 0, FILE_FLAG_OVERLAPPED, 4) != 0) {
-            fprintf(stderr, "uxplay_ipc: metadata pipe unavailable, continuing without it\n");
-            g_meta = INVALID_HANDLE_VALUE;
-        }
     }
     g_ready = 1;
 
@@ -341,8 +349,8 @@ int uxplay_ipc_init(const char *ctrl_pipe, const char *video_pipe, const char *m
     return 0;
 #else
     (void)ctrl_pipe;
+    (void)cmd_pipe;
     (void)video_pipe;
-    (void)meta_pipe;
     g_ready = 0;
     return 0;
 #endif
@@ -369,9 +377,15 @@ void uxplay_ipc_shutdown(void) {
 
     if (g_lock_inited) EnterCriticalSection(&g_lock);
     g_ready = 0;
-    if (g_ctrl != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_ctrl);
-        g_ctrl = INVALID_HANDLE_VALUE;
+    HANDLE ctrl_to_close = g_ctrl;
+    HANDLE cmd_to_close = g_cmd;
+    g_ctrl = INVALID_HANDLE_VALUE;
+    g_cmd = INVALID_HANDLE_VALUE;
+    if (ctrl_to_close != INVALID_HANDLE_VALUE) {
+        CloseHandle(ctrl_to_close);
+    }
+    if (cmd_to_close != INVALID_HANDLE_VALUE && cmd_to_close != ctrl_to_close) {
+        CloseHandle(cmd_to_close);
     }
     if (g_video != INVALID_HANDLE_VALUE) {
         CloseHandle(g_video);
@@ -379,12 +393,6 @@ void uxplay_ipc_shutdown(void) {
     }
     if (g_lock_inited) LeaveCriticalSection(&g_lock);
 
-    if (g_lock_inited) EnterCriticalSection(&g_meta_lock);
-    if (g_meta != INVALID_HANDLE_VALUE) {
-        CloseHandle(g_meta);
-        g_meta = INVALID_HANDLE_VALUE;
-    }
-    if (g_lock_inited) LeaveCriticalSection(&g_meta_lock);
 
     /* Free any nodes that were not drained */
     if (g_lock_inited) {
@@ -482,87 +490,6 @@ int uxplay_ipc_send_text(uint16_t type, const char *text) {
     return uxplay_ipc_send_ctrl(type, text, (uint32_t)strlen(text));
 }
 
-int uxplay_ipc_send_metadata(const uxplay_metadata_t *meta, const char *text, uint32_t text_len) {
-#ifdef _WIN32
-    if (!g_ready || g_meta == INVALID_HANDLE_VALUE || !meta) return -1;
-    if (!text) text_len = 0;
-
-    uint32_t body = (uint32_t)sizeof(uxplay_metadata_t) + text_len;
-    uint32_t total = (uint32_t)sizeof(uxplay_ctrl_hdr_t) + body;
-    uint8_t stack[2048];
-    uint8_t *buf = stack;
-    uint8_t *heap = NULL;
-    if (total > sizeof(stack)) {
-        heap = (uint8_t *)malloc(total);
-        buf = heap;
-        if (!buf) return -1;
-    }
-    uxplay_ctrl_hdr_t *hdr = (uxplay_ctrl_hdr_t *)buf;
-    hdr->magic = UXPLAY_IPC_MAGIC;
-    hdr->version = (uint16_t)UXPLAY_IPC_VERSION;
-    hdr->type = UXPLAY_MSG_METADATA;
-    hdr->payload_len = body;
-    memcpy(buf + sizeof(uxplay_ctrl_hdr_t), meta, sizeof(uxplay_metadata_t));
-    if (text_len) {
-        memcpy(buf + sizeof(uxplay_ctrl_hdr_t) + sizeof(uxplay_metadata_t), text, text_len);
-    }
-
-    EnterCriticalSection(&g_meta_lock);
-    int rc = ov_write_all(g_meta, buf, total, CTRL_IO_TIMEOUT_MS);
-    if (rc != 0) {
-        /* metadata pipe is optional: drop it, do NOT tear down the session */
-        CloseHandle(g_meta);
-        g_meta = INVALID_HANDLE_VALUE;
-    }
-    LeaveCriticalSection(&g_meta_lock);
-    free(heap);
-    return rc;
-#else
-    (void)meta; (void)text; (void)text_len;
-    return 0;
-#endif
-}
-
-int uxplay_ipc_send_coverart(uint16_t format, const void *image, uint32_t len) {
-#ifdef _WIN32
-    if (!g_ready || g_meta == INVALID_HANDLE_VALUE) return -1;
-    if (!image) len = 0;
-
-    uint32_t body = (uint32_t)sizeof(uxplay_coverart_t) + len;
-    uint32_t total = (uint32_t)sizeof(uxplay_ctrl_hdr_t) + body;
-    /* Cover art is typically tens/hundreds of KB, so always heap-allocate. */
-    uint8_t *buf = (uint8_t *)malloc(total);
-    if (!buf) return -1;
-
-    uxplay_ctrl_hdr_t *hdr = (uxplay_ctrl_hdr_t *)buf;
-    hdr->magic = UXPLAY_IPC_MAGIC;
-    hdr->version = (uint16_t)UXPLAY_IPC_VERSION;
-    hdr->type = UXPLAY_MSG_COVERART;
-    hdr->payload_len = body;
-
-    uxplay_coverart_t *ca = (uxplay_coverart_t *)(buf + sizeof(uxplay_ctrl_hdr_t));
-    ca->format = format;
-    ca->reserved = 0;
-    ca->size = len;
-    if (len) {
-        memcpy(buf + sizeof(uxplay_ctrl_hdr_t) + sizeof(uxplay_coverart_t), image, len);
-    }
-
-    EnterCriticalSection(&g_meta_lock);
-    int rc = ov_write_all(g_meta, buf, total, CTRL_IO_TIMEOUT_MS);
-    if (rc != 0) {
-        CloseHandle(g_meta);
-        g_meta = INVALID_HANDLE_VALUE;
-    }
-    LeaveCriticalSection(&g_meta_lock);
-    free(buf);
-    return rc;
-#else
-    (void)format; (void)image; (void)len;
-    return 0;
-#endif
-}
-
 int uxplay_ipc_send_video(const uxplay_video_hdr_t *hdr, const uint8_t *data, uint32_t len) {
 #ifdef _WIN32
     if (!g_ready || !g_writer_thread || !hdr) return -1;
@@ -656,11 +583,11 @@ int uxplay_ipc_send_video(const uxplay_video_hdr_t *hdr, const uint8_t *data, ui
 
 int uxplay_ipc_poll_host(uint16_t *out_type, void *payload, uint32_t payload_cap, uint32_t *out_len) {
 #ifdef _WIN32
-    if (!g_ready || g_ctrl == INVALID_HANDLE_VALUE) return -1;
+    if (!g_ready || g_cmd == INVALID_HANDLE_VALUE) return -1;
 
     /* Peek without blocking */
     DWORD avail = 0;
-    if (!PeekNamedPipe(g_ctrl, NULL, 0, NULL, &avail, NULL)) {
+    if (!PeekNamedPipe(g_cmd, NULL, 0, NULL, &avail, NULL)) {
         g_ready = 0;
         return -1;
     }
@@ -669,7 +596,7 @@ int uxplay_ipc_poll_host(uint16_t *out_type, void *payload, uint32_t payload_cap
     }
 
     uxplay_ctrl_hdr_t hdr;
-    if (ov_read_all(g_ctrl, &hdr, sizeof(hdr), CTRL_IO_TIMEOUT_MS) != 0) {
+    if (ov_read_all(g_cmd, &hdr, sizeof(hdr), CTRL_IO_TIMEOUT_MS) != 0) {
         g_ready = 0;
         return -1;
     }
@@ -690,7 +617,7 @@ int uxplay_ipc_poll_host(uint16_t *out_type, void *payload, uint32_t payload_cap
         }
     }
     if (hdr.payload_len) {
-        if (ov_read_all(g_ctrl, buf, hdr.payload_len, CTRL_IO_TIMEOUT_MS) != 0) {
+        if (ov_read_all(g_cmd, buf, hdr.payload_len, CTRL_IO_TIMEOUT_MS) != 0) {
             free(heap);
             g_ready = 0;
             return -1;

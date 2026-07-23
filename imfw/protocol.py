@@ -36,6 +36,7 @@ class MessageType(IntEnum):
     VIDEO_FLUSH = 14
     STREAM_RESET = 15
     VIDEO_CONFIG = 16
+    REQUEST_VIDEO_RESYNC = 19
 
 
 class LatencyMode(IntEnum):

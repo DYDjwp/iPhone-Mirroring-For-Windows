@@ -123,18 +123,25 @@ class ReceiverHost(QObject):
         super().__init__(parent)
         trace("host", "ReceiverHost.__init__")
         self._ctrl_pipe: Any = None
+        self._cmd_pipe: Any = None
         self._video_pipe: Any = None
         self._process: subprocess.Popen[str] | None = None
         self._stop_event = threading.Event()
+        self._stopping = threading.Event()
         self._ctrl_connected = threading.Event()
+        self._cmd_connected = threading.Event()
         self._video_connected = threading.Event()
         self._write_lock = threading.Lock()
-        self._write_queue: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        self._write_queue: queue.SimpleQueue[
+            tuple[MessageType, bytes] | None
+        ] = queue.SimpleQueue()
         self._writer_thread: threading.Thread | None = None
+        self._shutdown_sent = threading.Event()
         self._threads: list[threading.Thread] = []
         self._mode = LatencyMode.LOW
         self._running = False
         self._ctrl_name = ""
+        self._cmd_name = ""
         self._video_name = ""
         self._max_fps = 30
         self._preview_max_width = 2560
@@ -161,7 +168,8 @@ class ReceiverHost(QObject):
         self._mp_ctx = multiprocessing.get_context("spawn")
         self._decoder_in: Any = None
         self._decoder_ctrl: Any = None
-        self._decoder_out: Any = None
+        self._decoder_status_out: Any = None
+        self._decoder_frame_out: Any = None
         self._decoder_process: multiprocessing.Process | None = None
         self._decoder_generation = 0
         self._decoder_ready = threading.Event()
@@ -175,10 +183,14 @@ class ReceiverHost(QObject):
         self._decoder_preview_min_seq = 0
         self._decoder_restart_lock = threading.Lock()
         self._decoder_state_lock = threading.Lock()
+        self._video_resync_lock = threading.Lock()
+        self._last_video_resync_request = 0.0
+        self._video_resync_cooldown = 3.0
         self._decoder_pending_since = 0.0
         self._decoder_config = b""
         self._last_codec: int | None = None
         self._decode_errors = 0
+        self._decoder_error_streak = 0
         self._decoded_frames = 0
         self._dropped_frames = 0
 
@@ -266,15 +278,19 @@ class ReceiverHost(QObject):
             return
 
         self._stop_event.clear()
+        self._stopping.clear()
         with self._stream_state_lock:
             self._stream_generation += 1
             self._mirror_active = False
             self._disconnect_pending = False
             self._client_info = None
         self._ctrl_connected.clear()
+        self._cmd_connected.clear()
         self._video_connected.clear()
+        self._shutdown_sent.clear()
         self._decoder_ready.clear()
         self._decoder_needs_keyframe.set()
+        self._last_video_resync_request = 0.0
         self._decoder_commands = queue.SimpleQueue()
         self._write_queue = queue.SimpleQueue()
         self._mode = options.mode
@@ -301,6 +317,7 @@ class ReceiverHost(QObject):
         self._decoder_config = b""
         self._last_codec = None
         self._decode_errors = 0
+        self._decoder_error_streak = 0
         self._decoded_frames = 0
         self._dropped_frames = 0
         self._decoder_last_progress = time.monotonic()
@@ -315,7 +332,11 @@ class ReceiverHost(QObject):
         try:
             trace("pipe", "creating named pipes")
             self._create_pipes()
-            trace("pipe", f"created ctrl={self._ctrl_name} video={self._video_name}")
+            trace(
+                "pipe",
+                f"created ctrl={self._ctrl_name} cmd={self._cmd_name} "
+                f"video={self._video_name}",
+            )
         except Exception as exc:
             trace_exception("pipe", exc)
             self._close_pipe_handles()
@@ -347,6 +368,8 @@ class ReceiverHost(QObject):
             "-ipc",
             "-ctrl-pipe",
             self._ctrl_name,
+            "-cmd-pipe",
+            self._cmd_name,
             "-video-pipe",
             self._video_name,
         ]
@@ -429,9 +452,26 @@ class ReceiverHost(QObject):
         trace("host.stop", "called")
         if not self._running and self._process is None:
             return
-        if self._ctrl_connected.is_set():
+        if self._stopping.is_set():
+            trace("host.stop", "ignored: stop already in progress")
+            return
+        self._stopping.set()
+
+        if self._cmd_connected.is_set():
             try:
+                # Drop stale PING/mode/resync requests. SHUTDOWN must be the
+                # next command written, otherwise a blocked/slow receiver could
+                # spend the graceful-stop window draining irrelevant messages.
+                while True:
+                    try:
+                        self._write_queue.get_nowait()
+                    except queue.Empty:
+                        break
                 self.send_control(MessageType.SHUTDOWN)
+                # The command writer owns the command pipe. Wait briefly for
+                # it to confirm that SHUTDOWN actually reached the native
+                # receiver before closing handles or falling back to terminate.
+                self._shutdown_sent.wait(timeout=0.75)
             except Exception as exc:
                 trace("host.stop", f"shutdown control failed: {exc}")
         self._write_queue.put(None)
@@ -475,45 +515,101 @@ class ReceiverHost(QObject):
     def set_mode(self, mode: LatencyMode) -> None:
         self._mode = LatencyMode(mode)
         self._decoder_commands.put(("mode", self._mode))
-        if self._ctrl_connected.is_set():
+        if self._cmd_connected.is_set():
             self.send_control(MessageType.SET_MODE, MODE_PAYLOAD.pack(int(self._mode)))
         self._emit_log(f"Mode switched: {'Low latency' if self._mode == LatencyMode.LOW else 'A/V sync'}")
 
     def ping(self) -> None:
-        if self._ctrl_connected.is_set():
+        if self._cmd_connected.is_set():
             self.send_control(MessageType.PING)
 
+    def request_video_resync(self, reason: str) -> bool:
+        """Ask the native receiver to rebuild the active mirror session.
+
+        Legacy AirPlay mirroring does not expose a WebRTC-style PLI/FIR packet
+        through this codebase.  The reliable recovery path is therefore to
+        reset the current mirror session so iOS performs SETUP again and emits
+        fresh parameter sets followed by an IDR frame.
+        """
+        if self._stop_event.is_set() or not self._cmd_connected.is_set():
+            trace("video-resync", f"request unavailable; reason={reason}")
+            return False
+
+        now = time.monotonic()
+        with self._video_resync_lock:
+            elapsed = now - self._last_video_resync_request
+            if elapsed < self._video_resync_cooldown:
+                trace(
+                    "video-resync",
+                    f"request suppressed by cooldown elapsed={elapsed:.3f}s reason={reason}",
+                )
+                # A recent request is already rebuilding the mirror session;
+                # treat this wait cycle as covered so every P-frame does not
+                # enqueue another identical control message.
+                return True
+            self._last_video_resync_request = now
+
+        self._decoder_needs_keyframe.set()
+        trace("video-resync", f"requesting mirror resync: {reason}")
+        self.send_control(MessageType.REQUEST_VIDEO_RESYNC)
+        self.status_changed.emit(
+            "Video stream lost synchronization — requesting a fresh keyframe…"
+        )
+        return True
+
     def send_control(self, message_type: MessageType, payload: bytes = b"") -> None:
+        if self._stopping.is_set() and message_type != MessageType.SHUTDOWN:
+            trace("control-write", f"drop type={message_type.name}: stop in progress")
+            return
         trace("control-write", f"queue type={message_type.name} payload={len(payload)}")
-        self._write_queue.put(pack_control(message_type, payload))
+        self._write_queue.put((message_type, pack_control(message_type, payload)))
 
     def _control_writer_loop(self) -> None:
         trace("control-write", "loop enter")
-        while True:
-            data = self._write_queue.get()
-            if data is None:
-                break
-            if not self._ctrl_connected.is_set():
-                trace("control-write", "drop message: control not connected")
-                continue
-            handle = self._ctrl_pipe
-            if handle is None:
-                continue
-            try:
-                t0 = time.perf_counter()
-                with self._write_lock:
-                    win32file.WriteFile(handle, data)
-                trace("control-write", f"WriteFile end bytes={len(data)} dt={(time.perf_counter()-t0)*1000:.2f}ms")
-            except Exception as exc:
+        try:
+            self._connect_pipe(self._cmd_pipe, "command")
+            self._cmd_connected.set()
+            self._update_pipe_status()
+            while True:
+                item = self._write_queue.get()
+                if item is None:
+                    break
+                message_type, data = item
+                handle = self._cmd_pipe
+                if handle is None:
+                    continue
+                try:
+                    t0 = time.perf_counter()
+                    with self._write_lock:
+                        win32file.WriteFile(handle, data)
+                    trace(
+                        "control-write",
+                        f"WriteFile end type={message_type.name} bytes={len(data)} "
+                        f"dt={(time.perf_counter()-t0)*1000:.2f}ms",
+                    )
+                    if message_type == MessageType.SHUTDOWN:
+                        self._shutdown_sent.set()
+                except Exception as exc:
+                    if self._stop_event.is_set() or self._stopping.is_set():
+                        trace("control-write", f"pipe closed during shutdown: {exc}")
+                    else:
+                        trace_exception("control-write", exc)
+                        self.log_message.emit(f"Command pipe write failed: {exc}")
+                    break
+        except Exception as exc:
+            if self._stop_event.is_set() or self._stopping.is_set():
+                trace("control-write", f"command pipe closed during shutdown: {exc}")
+            else:
                 trace_exception("control-write", exc)
-                if not self._stop_event.is_set():
-                    self.log_message.emit(f"Control pipe write failed: {exc}")
-                break
-        trace("control-write", "loop exit")
+                self.log_message.emit(f"Command pipe disconnected: {exc}")
+        finally:
+            self._cmd_connected.clear()
+            trace("control-write", "loop exit")
 
     def _create_pipes(self) -> None:
         suffix = uuid.uuid4().hex
         self._ctrl_name = rf"\\.\pipe\IMFW_UxPlayCtrl_{suffix}"
+        self._cmd_name = rf"\\.\pipe\IMFW_UxPlayCmd_{suffix}"
         self._video_name = rf"\\.\pipe\IMFW_UxPlayVideo_{suffix}"
         security_attributes = self._make_security_attributes()
         common_mode = (
@@ -524,15 +620,25 @@ class ReceiverHost(QObject):
         )
         self._ctrl_pipe = win32pipe.CreateNamedPipe(
             self._ctrl_name,
-            win32pipe.PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            win32pipe.PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
             common_mode,
             1,
-            64 * 1024,
+            4 * 1024,
             64 * 1024,
             0,
             security_attributes,
         )
         try:
+            self._cmd_pipe = win32pipe.CreateNamedPipe(
+                self._cmd_name,
+                win32pipe.PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                common_mode,
+                1,
+                64 * 1024,
+                4 * 1024,
+                0,
+                security_attributes,
+            )
             self._video_pipe = win32pipe.CreateNamedPipe(
                 self._video_name,
                 win32pipe.PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -549,6 +655,9 @@ class ReceiverHost(QObject):
         except Exception:
             win32file.CloseHandle(self._ctrl_pipe)
             self._ctrl_pipe = None
+            if self._cmd_pipe is not None:
+                win32file.CloseHandle(self._cmd_pipe)
+                self._cmd_pipe = None
             raise
 
     @staticmethod
@@ -608,8 +717,10 @@ class ReceiverHost(QObject):
                 )
                 self._handle_control_message(header.message_type, payload)
         except Exception as exc:
-            trace_exception("control", exc)
-            if not self._stop_event.is_set():
+            if self._stop_event.is_set() or self._stopping.is_set():
+                trace("control", f"pipe closed during shutdown: {exc}")
+            else:
+                trace_exception("control", exc)
                 self.log_message.emit(f"Control pipe disconnected: {exc}")
                 self.status_changed.emit("Control pipe disconnected")
         finally:
@@ -698,6 +809,8 @@ class ReceiverHost(QObject):
     def _video_loop(self) -> None:
         trace("video", "loop enter")
         need_keyframe = True
+        keyframe_wait_started: float | None = None
+        resync_sent_for_current_wait = False
         expected_seq: int | None = None
         fps_window_start = time.monotonic()
         fps_window_frames = 0
@@ -889,7 +1002,6 @@ class ReceiverHost(QObject):
             while not self._stop_event.is_set():
                 if self._decoder_needs_keyframe.is_set():
                     need_keyframe = True
-                    self._decoder_needs_keyframe.clear()
                 drain_decoder_commands()
                 packet_counter += 1
                 noisy = packet_counter <= 5
@@ -918,6 +1030,11 @@ class ReceiverHost(QObject):
                 if log_packet:
                     trace("video", f"payload complete seq={header.seq} bytes={len(payload)}")
                 drain_decoder_commands()
+                # A decoder error/restart can occur while this packet is being
+                # read. Re-check the barrier immediately before deciding
+                # whether the packet may enter the decoder.
+                if self._decoder_needs_keyframe.is_set():
+                    need_keyframe = True
 
                 header_size = (int(header.width), int(header.height))
                 size_changed = (
@@ -959,10 +1076,10 @@ class ReceiverHost(QObject):
                 # decoder also handles a late initial config safely, so this is
                 # latency smoothing rather than a correctness dependency.
                 if packet_counter == 1 and header.is_keyframe and not self._decoder_config:
-                    metadata_deadline = time.monotonic() + 0.050
+                    config_deadline = time.monotonic() + 0.050
                     while (
                         not self._decoder_config
-                        and time.monotonic() < metadata_deadline
+                        and time.monotonic() < config_deadline
                         and not self._stop_event.is_set()
                     ):
                         time.sleep(0.001)
@@ -989,11 +1106,32 @@ class ReceiverHost(QObject):
                 expected_seq = header.seq + 1
 
                 if need_keyframe and not header.is_keyframe:
-                    if packet_counter <= 10:
-                        trace("video", f"skip non-keyframe seq={header.seq} while waiting for keyframe")
+                    now = time.monotonic()
+                    if keyframe_wait_started is None:
+                        keyframe_wait_started = now
+                        resync_sent_for_current_wait = False
+                    wait_age = now - keyframe_wait_started
+                    if packet_counter <= 10 or packet_counter % 120 == 0:
+                        trace(
+                            "video",
+                            f"skip non-keyframe seq={header.seq}; "
+                            f"waiting_for_keyframe={wait_age:.3f}s",
+                        )
+                    if wait_age >= 1.0 and not resync_sent_for_current_wait:
+                        resync_sent_for_current_wait = self.request_video_resync(
+                            f"no keyframe for {wait_age:.3f}s; latest_seq={header.seq}"
+                        )
                     continue
                 if header.is_keyframe:
+                    if need_keyframe:
+                        trace(
+                            "video-resync",
+                            f"keyframe recovery completed at seq={header.seq}",
+                        )
                     need_keyframe = False
+                    keyframe_wait_started = None
+                    resync_sent_for_current_wait = False
+                    self._decoder_needs_keyframe.clear()
 
                 if self._pipeline_mode == PIPELINE_TRANSPORT_ONLY:
                     fps_window_frames += 1
@@ -1082,8 +1220,10 @@ class ReceiverHost(QObject):
                     fps_window_start = now
                     fps_window_frames = 0
         except Exception as exc:
-            trace_exception("video", exc)
-            if not self._stop_event.is_set():
+            if self._stop_event.is_set() or self._stopping.is_set():
+                trace("video", f"pipe closed during shutdown: {exc}")
+            else:
+                trace_exception("video", exc)
                 self.log_message.emit(f"Video pipe disconnected: {exc}")
                 self.status_changed.emit("Video pipe disconnected")
         finally:
@@ -1105,16 +1245,18 @@ class ReceiverHost(QObject):
             # keyframe, which AirPlay mirroring almost never sends.
             self._decoder_in = self._mp_ctx.Queue(maxsize=128)
             self._decoder_ctrl = self._mp_ctx.Queue(maxsize=32)
-            # The GUI only ever consumes the newest preview. Keeping three raw
-            # frames is enough to bridge scheduling jitter without retaining a
-            # large stale RGB backlog in memory.
-            self._decoder_out = self._mp_ctx.Queue(maxsize=3)
+            # Completion/error state must never be evicted by large RGB
+            # previews.  Keep watchdog-driving messages on their own queue and
+            # make the preview queue deliberately disposable.
+            self._decoder_status_out = self._mp_ctx.Queue(maxsize=512)
+            self._decoder_frame_out = self._mp_ctx.Queue(maxsize=1)
             process = self._mp_ctx.Process(
                 target=worker_main,
                 args=(
                     self._decoder_in,
                     self._decoder_ctrl,
-                    self._decoder_out,
+                    self._decoder_status_out,
+                    self._decoder_frame_out,
                     str(log_path()),
                     "full" if self._pipeline_mode == PIPELINE_FULL else "decode_only",
                     self._preview_max_width,
@@ -1149,7 +1291,8 @@ class ReceiverHost(QObject):
             self._decoder_process = None
             self._decoder_in = None
             self._decoder_ctrl = None
-            self._decoder_out = None
+            self._decoder_status_out = None
+            self._decoder_frame_out = None
             if control_queue is not None:
                 try:
                     control_queue.put_nowait(("stop",))
@@ -1171,11 +1314,14 @@ class ReceiverHost(QObject):
             return
         trace("decoder-parent", f"RESTART reason={reason}")
         self.log_message.emit(f"Decoder process unresponsive; isolated and restarted: {reason}")
+        # Set the barrier before stopping the old worker. Otherwise the video
+        # thread can enqueue a P-frame into the newly-created decoder during
+        # the small restart window.
+        self._decoder_needs_keyframe.set()
         self._stop_decoder_process()
         if self._stop_event.is_set():
             return
         self._start_decoder_process()
-        self._decoder_needs_keyframe.set()
         if self._decoder_config and self._decoder_ctrl is not None:
             try:
                 self._decoder_ctrl.put_nowait(
@@ -1193,6 +1339,16 @@ class ReceiverHost(QObject):
         make_preview: bool,
         pts_ns: int = 0,
     ) -> bool:
+        # Last-chance race barrier: a decoder error may be reported after the
+        # video thread checked its local state but before it enqueues this
+        # packet. Never feed a P-frame into a fresh decoder generation.
+        if self._decoder_needs_keyframe.is_set() and not keyframe:
+            self._dropped_frames += 1
+            trace(
+                "decoder-parent",
+                f"reject non-keyframe seq={seq}: decoder awaiting IDR",
+            )
+            return False
         input_queue = self._decoder_in
         process = self._decoder_process
         if input_queue is None or process is None or not process.is_alive():
@@ -1233,27 +1389,23 @@ class ReceiverHost(QObject):
 
     def _decoder_output_loop(self) -> None:
         trace("decoder-parent", "output loop enter")
-        while not self._stop_event.is_set():
-            output_queue = self._decoder_out
-            if output_queue is None:
-                time.sleep(0.1)
-                continue
-            try:
-                message = output_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            except (EOFError, OSError) as exc:
-                trace("decoder-parent", f"output queue closed: {exc}")
-                time.sleep(0.1)
-                continue
+        first_preview_logged = False
+
+        def handle_message(message: tuple[Any, ...], source_queue: Any, source: str) -> None:
+            nonlocal first_preview_logged
             if not message:
-                continue
-            # A decoder restart can leave one late message in the previous
-            # generation's queue. Never let that stale message mutate the
-            # counters or replace the current frame.
-            if output_queue is not self._decoder_out:
-                trace("decoder-parent", f"discard stale decoder message kind={message[0]}")
-                continue
+                return
+            current_queue = (
+                self._decoder_status_out if source == "status" else self._decoder_frame_out
+            )
+            # A restart may leave a late item in a previous generation's queue.
+            if source_queue is not current_queue:
+                trace(
+                    "decoder-parent",
+                    f"discard stale decoder {source} message kind={message[0]}",
+                )
+                return
+
             kind = message[0]
             if kind in ("frame", "done", "error"):
                 seq = int(message[1])
@@ -1264,10 +1416,12 @@ class ReceiverHost(QObject):
                         "decoder-parent",
                         f"discard pre-reconfigure {kind} seq={seq} minimum={minimum_seq}",
                     )
-                    continue
-            now = time.monotonic()
-            with self._decoder_state_lock:
-                self._decoder_last_progress = now
+                    return
+
+            if source == "status":
+                with self._decoder_state_lock:
+                    self._decoder_last_progress = time.monotonic()
+
             if kind == "ready":
                 _, version, pid = message
                 self._decoder_ready.set()
@@ -1275,11 +1429,6 @@ class ReceiverHost(QObject):
                 trace("milestone", "DECODER_PROCESS_READY")
             elif kind == "frame":
                 _, seq, width, height, stride, raw, decode_ms, convert_ms, pts_ns = message
-                with self._decoder_state_lock:
-                    self._decoder_done_seq = max(self._decoder_done_seq, int(seq))
-                    if self._decoder_done_seq >= self._decoder_last_seq:
-                        self._decoder_pending_since = 0.0
-                self._decoded_frames += 1
                 self._store_frame(RawFrame(raw, width, height, stride, seq, pts_ns))
                 if seq <= 5 or seq % 120 == 0 or decode_ms > 50 or convert_ms > 50:
                     trace(
@@ -1287,7 +1436,8 @@ class ReceiverHost(QObject):
                         f"DECODED_FRAME seq={seq} {width}x{height} "
                         f"decode={decode_ms:.2f}ms convert={convert_ms:.2f}ms",
                     )
-                if self._decoded_frames == 1:
+                if not first_preview_logged:
+                    first_preview_logged = True
                     self.log_message.emit(f"First frame decoded: preview {width}x{height}")
             elif kind == "done":
                 _, seq, frame_count, decode_ms = message
@@ -1296,8 +1446,12 @@ class ReceiverHost(QObject):
                     if self._decoder_done_seq >= self._decoder_last_seq:
                         self._decoder_pending_since = 0.0
                 self._decoded_frames += int(frame_count)
+                self._decoder_error_streak = 0
                 if seq <= 5 or decode_ms > 250:
-                    trace("decoder-parent", f"done seq={seq} frames={frame_count} dt={decode_ms:.2f}ms")
+                    trace(
+                        "decoder-parent",
+                        f"done seq={seq} frames={frame_count} dt={decode_ms:.2f}ms",
+                    )
             elif kind == "error":
                 _, seq, text, dt = message
                 with self._decoder_state_lock:
@@ -1305,13 +1459,65 @@ class ReceiverHost(QObject):
                     if self._decoder_done_seq >= self._decoder_last_seq:
                         self._decoder_pending_since = 0.0
                 self._decode_errors += 1
+                self._decoder_error_streak += 1
                 trace("decoder-parent", f"error seq={seq} dt={dt:.2f}ms text={text}")
                 if self._decode_errors <= 5 or self._decode_errors % 30 == 0:
-                    self.log_message.emit(f"Video decode failed (error #{self._decode_errors}): {text}")
-                self._decoder_needs_keyframe.set()
+                    self.log_message.emit(
+                        f"Video decode failed (error #{self._decode_errors}): {text}"
+                    )
+                # A single corrupt packet in an established decoder can often
+                # recover on the next frame. Reformat failures do not damage
+                # the compressed reference chain at all. Enter IDR recovery
+                # only when the decoder could not open or errors repeat.
+                requires_keyframe = text.startswith("decoder open:") or (
+                    not text.startswith("reformat:")
+                    and self._decoder_error_streak >= 3
+                )
+                if requires_keyframe:
+                    trace(
+                        "decoder-parent",
+                        f"enter keyframe recovery after error streak={self._decoder_error_streak}",
+                    )
+                    self._decoder_needs_keyframe.set()
             elif kind == "fatal":
                 trace("decoder-parent", f"fatal: {message[1]}")
                 self.fatal_error.emit(f"Decoder process error: {message[1]}")
+
+        while not self._stop_event.is_set():
+            status_queue = self._decoder_status_out
+            frame_queue = self._decoder_frame_out
+            if status_queue is None or frame_queue is None:
+                time.sleep(0.1)
+                continue
+
+            try:
+                message = status_queue.get(timeout=0.05)
+                handle_message(message, status_queue, "status")
+                # Drain status promptly so the watchdog counters cannot lag
+                # behind simply because previews are being copied to the GUI.
+                while True:
+                    message = status_queue.get_nowait()
+                    handle_message(message, status_queue, "status")
+            except queue.Empty:
+                pass
+            except (EOFError, OSError, ValueError) as exc:
+                trace("decoder-parent", f"status queue closed: {exc}")
+                time.sleep(0.1)
+                continue
+
+            # The preview queue has size one, but drain defensively and display
+            # only the newest frame if a platform briefly exposes more than one.
+            latest_frame_message: tuple[Any, ...] | None = None
+            try:
+                while True:
+                    latest_frame_message = frame_queue.get_nowait()
+            except queue.Empty:
+                pass
+            except (EOFError, OSError, ValueError) as exc:
+                trace("decoder-parent", f"frame queue closed: {exc}")
+            if latest_frame_message is not None:
+                handle_message(latest_frame_message, frame_queue, "frame")
+
         trace("decoder-parent", "output loop exit")
 
     def _decoder_watchdog_loop(self) -> None:
@@ -1337,10 +1543,16 @@ class ReceiverHost(QObject):
             # waited on the AirPlay picker before starting mirroring.
             reference = max(pending_since, last_progress)
             age = now - reference
-            if pending and age > 6.0:
+            outstanding = max(0, last_seq - done_seq)
+            # A single frame may legitimately spend longer in an expensive
+            # Windows colour conversion.  Multiple outstanding frames still
+            # use the shorter timeout so a true native decoder stall recovers
+            # promptly.
+            timeout = 12.0 if outstanding == 1 else 6.0
+            if pending and age > timeout:
                 self._restart_decoder_process(
                     f"no decode progress for {age:.1f}s; last_enqueued={last_seq}, "
-                    f"last_done={done_seq}"
+                    f"last_done={done_seq}, outstanding={outstanding}"
                 )
         trace("decoder-watchdog", "loop exit")
 
@@ -1407,7 +1619,10 @@ class ReceiverHost(QObject):
                     with self._process_log_lock:
                         self._process_log_buffer.append(line)
         except Exception as exc:
-            trace_exception("receiver-stdout", exc)
+            if self._stop_event.is_set() or self._stopping.is_set():
+                trace("receiver-stdout", f"stdout closed during shutdown: {exc}")
+            else:
+                trace_exception("receiver-stdout", exc)
         trace("receiver-stdout", "loop exit")
 
     def _process_watch_loop(self) -> None:
@@ -1416,7 +1631,7 @@ class ReceiverHost(QObject):
             return
         return_code = process.wait()
         trace("receiver", f"process exited code={return_code}")
-        if not self._stop_event.is_set():
+        if not self._stop_event.is_set() and not self._stopping.is_set():
             self._stop_event.set()
             self._write_queue.put(None)
             self._stop_decoder_process()
@@ -1428,22 +1643,29 @@ class ReceiverHost(QObject):
     def _update_pipe_status(self) -> None:
         trace(
             "pipe",
-            f"status ctrl={self._ctrl_connected.is_set()} video={self._video_connected.is_set()}",
+            f"status ctrl={self._ctrl_connected.is_set()} "
+            f"cmd={self._cmd_connected.is_set()} video={self._video_connected.is_set()}",
         )
-        if self._ctrl_connected.is_set() and self._video_connected.is_set():
+        if (
+            self._ctrl_connected.is_set()
+            and self._cmd_connected.is_set()
+            and self._video_connected.is_set()
+        ):
             self.status_changed.emit("receiver connected — registering AirPlay service…")
 
     def _set_not_running(self, status: str) -> None:
         was_running = self._running
         self._running = False
         self._ctrl_connected.clear()
+        self._cmd_connected.clear()
         self._video_connected.clear()
         self.status_changed.emit(status)
         if was_running:
             self.running_changed.emit(False)
+        self._stopping.clear()
 
     def _close_pipe_handles(self) -> None:
-        for attr in ("_ctrl_pipe", "_video_pipe"):
+        for attr in ("_ctrl_pipe", "_cmd_pipe", "_video_pipe"):
             handle = getattr(self, attr)
             if handle is not None:
                 try:
